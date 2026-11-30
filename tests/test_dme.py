@@ -79,3 +79,26 @@ def test_aim_3d(device):
     assert np.allclose(d2, d3[:, :2], atol=1e-5)          # x-y is not changed by the z step
     e = rmsd(d3, gt)
     assert (e < 0.05).all(), e                              # uncorrected: 0.33, 0.62 px and 0.17 um
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_aim_memory_budget(device):
+    """The result does not depend on the GPU memory budget (chunked lookup, CPU reference table), and the budget is
+    respected on the device."""
+    from dme import aim
+    for D in (2, 3):
+        pos, fr, crlb, gt = simulate(D, n_sites=400)
+        kw = dict(interval=20, intersect_d=0.2, device=device, intersect_dz=0.1 if D == 3 else None)
+        ref = aim(pos, fr, **kw)
+        for budget in (2 ** 25, 1):                      # 32 MiB is the floor: chunks of a few thousand cells
+            assert np.array_equal(aim(pos, fr, max_gpu_bytes=budget, **kw), ref)
+    if device == 'cuda':
+        rng = np.random.default_rng(0)
+        n, F = 2_000_000, 400
+        fr = np.sort(rng.integers(0, F, n))
+        pos = rng.uniform(0, 300, (n, 2)).astype(np.float32)
+        torch.cuda.empty_cache()
+        base = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        aim(pos, fr, interval=40, intersect_d=0.1, device='cuda', max_gpu_bytes=2 ** 28)
+        assert torch.cuda.max_memory_allocated() - base <= 2 ** 28

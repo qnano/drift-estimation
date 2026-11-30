@@ -57,9 +57,10 @@ The class `DME` runs DME v2; there is no temporal resolution or other setting to
 - `est.precision()`: estimates the drift again on two halves of the data and returns their RMS difference per axis, an
   indication of the precision (about doubles the run time). The two traces are in `est.drift_halves`.
 - `est.plot(pixelsize=...)`: figure of the trace.
-- `DME(device=..., gpu_memory_gb=8, isotropic3d=False, verbose=False)`: `gpu_memory_gb` is the GPU memory the
-  estimation may use (or what is free, if less). Everything stays on the GPU; the work is split into smaller chunks
-  when less memory is allowed. The localizations themselves must fit (about 1.5 GB for 7M localizations).
+- `DME(device=..., gpu_memory_gb=4, isotropic3d=False, verbose=False)`: `gpu_memory_gb` is the GPU memory the
+  estimation may use (default 4, or what is free, if less). The AIM initialization streams the localizations through
+  the device in segments, and the other stages work in chunks sized to this budget. The localizations themselves must
+  fit (about 1.5 GB for 7M localizations).
 - `fit(..., numframes=..., max_spots=...)`: the movie length, if the last frames have no localizations; `max_spots`
   uses only the most precise localizations.
 

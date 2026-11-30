@@ -133,7 +133,7 @@ is not given with the data; 117.0 / 118.2 nm (tubulin) and 134.9 / 142.0 nm (por
 from the scale of the Ries-lab submission on the challenge site. z is in stage units of the bead calibration (for
 tubulin with an assumed 10 nm step). In rendered images the methods are hard to tell apart: a few nm of drift error
 is small next to the ~10 nm localization precision of this data. GPU memory is that of the process as reported by nvidia-smi, CUDA context included; DME v2 stays within its
-memory budget (`gpu_memory_gb`, default 8). Scripts: `benchmark/realdata_epfl/`.
+memory budget (`gpu_memory_gb`, default 4). Scripts: `benchmark/realdata_epfl/`.
 
 ## Reproducing
 

@@ -135,6 +135,8 @@ class DMEGrid:
         offs = [o for o in offs if o >= 0]
         I, J = [], []
         ar = torch.arange(self.N, device=dev)
+        gb = gpu_budget(dev)
+        max_cand = max(int((4e9 if gb is None else gb) / 4 / 100), 1 << 20)
         for o in offs:
             nk = skey + o
             lo = torch.searchsorted(skey, nk, side='left')
@@ -142,15 +144,21 @@ class DMEGrid:
             if o == 0:
                 lo = ar + 1
             cnt = (hi - lo).clamp(min=0)
-            tot = int(cnt.sum())
-            if tot == 0:
-                continue
-            ii = torch.repeat_interleave(ar, cnt)
-            jj = torch.repeat_interleave(lo - (cnt.cumsum(0) - cnt), cnt) + torch.arange(tot, device=dev)
-            ii, jj = order[ii], order[jj]
-            d = v[ii] - v[jj]
-            m = (d * d).sum(1) < R * R
-            I.append(ii[m]); J.append(jj[m])
+            cs = cnt.cumsum(0)
+            s0 = 0
+            while s0 < self.N:                  # chunks of bounded candidate count (about 100 bytes per candidate)
+                base = int(cs[s0 - 1]) if s0 else 0
+                s1 = max(int(torch.searchsorted(cs, base + max_cand, right=True)), s0 + 1)
+                c = cnt[s0:s1]
+                tot = int(c.sum())
+                if tot:
+                    ii = torch.repeat_interleave(ar[s0:s1], c)
+                    jj = torch.repeat_interleave(lo[s0:s1] - (c.cumsum(0) - c), c) + torch.arange(tot, device=dev)
+                    ii, jj = order[ii], order[jj]
+                    d = v[ii] - v[jj]
+                    m = (d * d).sum(1) < R * R
+                    I.append(ii[m]); J.append(jj[m])
+                s0 = s1
         if I:
             I, J = torch.cat(I), torch.cat(J)
         else:

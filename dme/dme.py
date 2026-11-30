@@ -37,14 +37,14 @@ class DME:
         est.plot(pixelsize=108.3)                    # optional: matplotlib figure of the trace(s)
 
     device:         torch device; default 'cuda' if available, else 'cpu'
-    gpu_memory_gb:  GPU memory the estimation may use (or what is free on the device, if less). Everything stays on
-                    the GPU; the work is split into smaller chunks when less memory is allowed
+    gpu_memory_gb:  GPU memory the estimation may use (default 4, or what is free on the device, if less). The work
+                    is split into smaller chunks when less memory is allowed
     isotropic3d:    3D data: evaluate the objective in 3D instead of on the x-y and x-z projections. Only worth it for
                     very dense 3D samples where structures at different depths overlap in projection; much slower
     verbose:        print progress
     """
 
-    def __init__(self, device=None, gpu_memory_gb=8.0, isotropic3d=False, verbose=False):
+    def __init__(self, device=None, gpu_memory_gb=4.0, isotropic3d=False, verbose=False):
         self.device = default_device(device)
         self.gpu_memory_gb = float(gpu_memory_gb)
         self.isotropic3d = isotropic3d
@@ -141,7 +141,7 @@ def dme_estimate(positions, framenum, crlb, framesperbin=None, imgshape=None,
                  device=None,
                  verbose=True,
                  isotropic3d=False,
-                 gpuMemoryGB=8,
+                 gpuMemoryGB=4,
                  **legacy_kwargs):
     """
     Function interface, kept for compatibility with earlier versions and for the 2021 algorithm (method='v1').
@@ -175,9 +175,10 @@ def dme_estimate(positions, framenum, crlb, framesperbin=None, imgshape=None,
                    is cheaper) instead of on the x-y and x-z projections. Only worth it for very dense 3D samples where
                    binding sites at different depths overlap in projection; much slower.
 
-    gpuMemoryGB:   GPU memory the estimation may use (default 8, or what is free on the device if that is less).
-                   All work stays on the GPU; the chunk sizes of the pair sums, density grids and per-frame
-                   decompositions are scaled to this budget, so less memory means more, smaller chunks
+    gpuMemoryGB:   GPU memory the estimation may use (default 4, or what is free on the device if that is less).
+                   The AIM initialization streams the localizations through the device segment by segment; the chunk
+                   sizes of the pair sums, density grids and per-frame decompositions are scaled to this budget, so
+                   less memory means more, smaller chunks
 
     Returns drift [F, D] (corrected positions = positions - drift[framenum]), and if estimatePrecision is True
     also (drift_set1, drift_set2).

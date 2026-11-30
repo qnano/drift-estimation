@@ -33,7 +33,7 @@ def default_device(device=None):
     return 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
-GPU_MEMORY_LIMIT_GB = 8.0     # set by dme_estimate(gpuMemoryGB=...)
+GPU_MEMORY_LIMIT_GB = 4.0     # default cap; set by dme_estimate(gpuMemoryGB=...) / DME(gpu_memory_gb=...)
 
 
 def gpu_budget(device):
