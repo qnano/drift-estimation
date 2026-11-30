@@ -58,9 +58,11 @@ The class `DME` runs DME v2; there is no temporal resolution or other setting to
   indication of the precision (about doubles the run time). The two traces are in `est.drift_halves`.
 - `est.plot(pixelsize=...)`: figure of the trace.
 - `DME(device=..., gpu_memory_gb=4, isotropic3d=False, verbose=False)`: `gpu_memory_gb` is the GPU memory the
-  estimation may use (default 4, or what is free, if less). The AIM initialization streams the localizations through
-  the device in segments, and the other stages work in chunks sized to this budget. The localizations themselves must
-  fit (about 1.5 GB for 7M localizations).
+  estimation may use (default 4, or what is free, if less). It is a hard limit: PyTorch's allocator may not reserve
+  more during the estimation, and CuPy allocates through PyTorch; only the CUDA context (about 0.3 GB) comes on top.
+  The AIM initialization streams the localizations through the device in segments, and the other stages work in
+  chunks sized to this budget. The localizations themselves must fit (about 1.5 GB for 7M localizations); if they do
+  not, `fit` raises `torch.OutOfMemoryError`; use `max_spots` or allow more memory.
 - `fit(..., numframes=..., max_spots=...)`: the movie length, if the last frames have no localizations; `max_spots`
   uses only the most precise localizations.
 

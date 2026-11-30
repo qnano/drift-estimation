@@ -478,6 +478,8 @@ def dme_grid_estimate(positions, framenum, crlb, framesperbin, init='auto', scal
             for kind in ('aim', 'zero', 'rcc'):
                 try:
                     dk, sk = level(p, f, initial(kind, p, f), *levels[0], f'{label}/init={kind}')
+                except torch.OutOfMemoryError:   # the memory cap (dme_gpu.memory_cap): not an init failure
+                    raise
                 except Exception as ex:          # e.g. RCC on degenerate data
                     if verbose:
                         print(f"DMEv2[{label}] init {kind} failed: {ex}")

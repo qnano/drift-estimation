@@ -15,6 +15,7 @@ Differences from the original implementation:
 """
 import os
 import time
+import contextlib
 import math
 import itertools
 import numpy as np
@@ -33,7 +34,7 @@ def default_device(device=None):
     return 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
-GPU_MEMORY_LIMIT_GB = 4.0     # default cap; set by dme_estimate(gpuMemoryGB=...) / DME(gpu_memory_gb=...)
+GPU_MEMORY_LIMIT_GB = 4.0     # hard cap (memory_cap); set by dme_estimate(gpuMemoryGB=...) / DME(gpu_memory_gb=...)
 
 
 def gpu_budget(device):
@@ -44,6 +45,56 @@ def gpu_budget(device):
         return None
     free = torch.cuda.mem_get_info(dev)[0] + torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
     return max(min(GPU_MEMORY_LIMIT_GB * 1e9 - torch.cuda.memory_allocated(dev), free), 64e6)
+
+
+_cap_depth = 0
+
+
+@contextlib.contextmanager
+def memory_cap(device):
+    """Hard limit on the GPU memory of an estimation: GPU_MEMORY_LIMIT_GB on top of what PyTorch has allocated on the
+    device when it starts. gpu_budget only sizes the chunks; this enforces the limit. PyTorch's cache is emptied on
+    entry (the per-process fraction only limits new reservations, so cached blocks would bypass it); the caching
+    allocator may then not reserve more than the limit (it frees cached blocks and retries first, so fragmentation
+    cannot push it over), and CuPy allocates through PyTorch inside the block, so its memory counts too. The CUDA
+    context (about 0.3 GB) comes on top. Exceeding the limit raises torch.OutOfMemoryError. Nested use is a no-op; the
+    previous per-process fraction and CuPy allocator are restored on exit. No-op on the CPU."""
+    global _cap_depth
+    dev = torch.device(device)
+    if dev.type != 'cuda' or _cap_depth:
+        yield
+        return
+    if dev.index is None:
+        dev = torch.device('cuda', torch.cuda.current_device())
+    torch.zeros(1, device=dev)                                  # initialize the context / allocator
+    total = torch.cuda.get_device_properties(dev).total_memory
+    prev = torch.cuda.get_per_process_memory_fraction(dev)
+    torch.cuda.empty_cache()            # the fraction only limits new reservations: cached blocks would bypass it
+    limit = torch.cuda.memory_allocated(dev) + GPU_MEMORY_LIMIT_GB * 1e9
+    torch.cuda.set_per_process_memory_fraction(min(1.0, limit / total), dev)
+    cp = contextlib.nullcontext()
+    if cupy_available(dev):
+        import cupy
+
+        def alloc(size):
+            t = torch.empty(max(int(size), 1), dtype=torch.uint8, device=dev)
+            return cupy.cuda.MemoryPointer(cupy.cuda.UnownedMemory(t.data_ptr(), size, t), 0)
+        cp = cupy.cuda.using_allocator(alloc)
+    _cap_depth += 1
+    try:
+        with cp:
+            yield
+    finally:
+        _cap_depth -= 1
+        torch.cuda.set_per_process_memory_fraction(prev, dev)
+
+
+def out_of_memory(ex, n):
+    """torch.OutOfMemoryError with a hint, for an estimation of n localizations that hit memory_cap."""
+    return torch.OutOfMemoryError(
+        f"DME: the estimation of {n} localizations does not fit in the GPU memory limit of {GPU_MEMORY_LIMIT_GB:g} GB "
+        f"(gpu_memory_gb / gpuMemoryGB). Allow more memory, or use fewer localizations (max_spots / maxspots). "
+        f"PyTorch: {ex}")
 
 
 def mem_scale(device):

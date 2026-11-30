@@ -22,6 +22,7 @@ commit 2ee39f7).
 import time
 import warnings
 import numpy as np
+import torch
 
 from . import dme_gpu
 from .dme_gpu import default_device
@@ -37,8 +38,10 @@ class DME:
         est.plot(pixelsize=108.3)                    # optional: matplotlib figure of the trace(s)
 
     device:         torch device; default 'cuda' if available, else 'cpu'
-    gpu_memory_gb:  GPU memory the estimation may use (default 4, or what is free on the device, if less). The work
-                    is split into smaller chunks when less memory is allowed
+    gpu_memory_gb:  GPU memory the estimation may use (default 4, or what is free on the device, if less): a hard limit
+                    on what PyTorch and CuPy allocate during fit / precision (the CUDA context, ~0.3 GB, comes on top).
+                    The work is split into smaller chunks when less memory is allowed; if the data does not fit,
+                    torch.OutOfMemoryError (use max_spots, or allow more)
     isotropic3d:    3D data: evaluate the objective in 3D instead of on the x-y and x-z projections. Only worth it for
                     very dense 3D samples where structures at different depths overlap in projection; much slower
     verbose:        print progress
@@ -58,8 +61,14 @@ class DME:
     def _estimate(self, p, f, c, verbose):
         from .dme_prior import dme_prior_estimate
         dme_gpu.GPU_MEMORY_LIMIT_GB = self.gpu_memory_gb
-        return dme_prior_estimate(p, f, c, numframes=self.numframes, device=self.device, verbose=verbose,
-                                  isotropic3d=self.isotropic3d)
+        try:
+            with dme_gpu.memory_cap(self.device):
+                return dme_prior_estimate(p, f, c, numframes=self.numframes, device=self.device, verbose=verbose,
+                                          isotropic3d=self.isotropic3d)
+        except torch.OutOfMemoryError as ex:
+            if str(ex).startswith('DME:'):
+                raise
+            raise dme_gpu.out_of_memory(ex, len(p)) from ex
 
     def fit(self, positions, framenum, crlb, numframes=None, max_spots=None):
         """Estimate the drift. positions [N, D] (D = 2 or 3; e.g. x, y in pixels and z in microns), framenum [N]
@@ -178,7 +187,8 @@ def dme_estimate(positions, framenum, crlb, framesperbin=None, imgshape=None,
     gpuMemoryGB:   GPU memory the estimation may use (default 4, or what is free on the device if that is less).
                    The AIM initialization streams the localizations through the device segment by segment; the chunk
                    sizes of the pair sums, density grids and per-frame decompositions are scaled to this budget, so
-                   less memory means more, smaller chunks
+                   less memory means more, smaller chunks. A hard limit (PyTorch and CuPy allocations; the CUDA
+                   context comes on top): data that does not fit raises torch.OutOfMemoryError (use maxspots).
 
     Returns drift [F, D] (corrected positions = positions - drift[framenum]), and if estimatePrecision is True
     also (drift_set1, drift_set2).
@@ -213,6 +223,32 @@ def dme_estimate(positions, framenum, crlb, framesperbin=None, imgshape=None,
         warnings.warn("method='v2' uses the mean CRLB; use method='v1' for per-spot CRLB")
     t0 = time.time()
 
+    try:
+        with dme_gpu.memory_cap(device):
+            r = _dispatch(method, positions, framenum, crlb, framesperbin, init, F, device, gpuMemoryGB, isotropic3d,
+                          verbose, estimatePrecision, maxIterations, perSpotCRLB, initializeWithRCC, rccZoom,
+                          coarseFramesPerBin, coarseSigma, coarseMaxIterations)
+    except torch.OutOfMemoryError as ex:
+        if str(ex).startswith('DME:'):                          # already explained by DME.fit
+            raise
+        raise dme_gpu.out_of_memory(ex, len(positions)) from ex
+
+    if verbose:
+        print(f"dme_estimate (method={method}, device={device}): {time.time() - t0:.1f}s", flush=True)
+
+    if estimatePrecision:
+        drift, (d1, d2) = r
+    else:
+        drift, d1, d2 = r, None, None
+    if display:
+        plot_drift(drift, d1, d2, pixelsize)
+    return (drift, (d1, d2)) if estimatePrecision else drift
+
+
+def _dispatch(method, positions, framenum, crlb, framesperbin, init, F, device, gpuMemoryGB, isotropic3d, verbose,
+              estimatePrecision, maxIterations, perSpotCRLB, initializeWithRCC, rccZoom, coarseFramesPerBin,
+              coarseSigma, coarseMaxIterations):
+    """The estimation of dme_estimate (inside its memory cap)."""
     if method == 'v2' and framesperbin is None:
         if init is not None:
             warnings.warn("initialEstimate is ignored when framesperbin is None")
@@ -238,17 +274,7 @@ def dme_estimate(positions, framenum, crlb, framesperbin=None, imgshape=None,
                              coarseMaxIterations=coarseMaxIterations, numframes=F, device=device, verbose=verbose)
     else:
         raise ValueError(f"method must be 'v1' or 'v2', got {method!r}")
-
-    if verbose:
-        print(f"dme_estimate (method={method}, device={device}): {time.time() - t0:.1f}s", flush=True)
-
-    if estimatePrecision:
-        drift, (d1, d2) = r
-    else:
-        drift, d1, d2 = r, None, None
-    if display:
-        plot_drift(drift, d1, d2, pixelsize)
-    return (drift, (d1, d2)) if estimatePrecision else drift
+    return r
 
 
 def precision(drift_set1, drift_set2):

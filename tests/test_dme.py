@@ -102,3 +102,21 @@ def test_aim_memory_budget(device):
         torch.cuda.reset_peak_memory_stats()
         aim(pos, fr, interval=40, intersect_d=0.1, device='cuda', max_gpu_bytes=2 ** 28)
         assert torch.cuda.max_memory_allocated() - base <= 2 ** 28
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA')
+def test_gpu_memory_cap():
+    """gpu_memory_gb is a hard limit on what the allocator reserves; too little memory raises a DME OutOfMemoryError,
+    and the previous per-process memory fraction is restored."""
+    pos, fr, crlb, gt = simulate(2, n_frames=2000, n_sites=2000, fov=200)
+    torch.cuda.empty_cache()
+    base = torch.cuda.memory_reserved()
+    torch.cuda.reset_peak_memory_stats()
+    est = DME(device='cuda', gpu_memory_gb=0.25).fit(pos, fr, crlb)
+    assert torch.cuda.max_memory_reserved() - base <= 0.25e9
+    assert rmsd(est.drift, gt).max() < 0.05
+    with pytest.raises(torch.OutOfMemoryError, match='DME: '):
+        DME(device='cuda', gpu_memory_gb=0.001).fit(pos, fr, crlb)
+    with pytest.raises(torch.OutOfMemoryError, match='DME: '):
+        dme_estimate(pos, fr, crlb, gpuMemoryGB=0.001, device='cuda', estimatePrecision=False)
+    assert torch.cuda.get_per_process_memory_fraction(torch.cuda.current_device()) == 1.0
