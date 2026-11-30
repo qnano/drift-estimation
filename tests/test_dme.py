@@ -148,3 +148,13 @@ def test_grid_chunked_corners():
     for other in out[1:]:
         for a, b in zip(out[0], other):
             torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-6)
+
+
+def test_max_spots_equal_crlb():
+    """With equal CRLBs, max_spots samples the whole movie (not the first localizations in file order)."""
+    from dme.dme import most_precise
+    pos, fr, crlb, gt = simulate(2)
+    idx = most_precise(crlb, len(pos) // 4)
+    assert len(np.unique(idx)) == len(pos) // 4 and fr[idx].max() > 0.95 * fr.max()
+    c = crlb.copy(); c[:10] *= 0.5
+    assert set(range(10)) <= set(most_precise(c, 100).tolist())     # the most precise are still taken first

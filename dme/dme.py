@@ -27,6 +27,15 @@ import torch
 from . import dme_gpu
 from .dme_gpu import default_device
 
+def most_precise(crlb, n):
+    """Sorted indices of the n localizations with the smallest CRLB (product over the axes). Ties are broken at random
+    (fixed seed): with equal CRLBs, e.g. a constant precision, the subset is a uniform sample over the whole movie,
+    not the first n localizations in file order (which would cover only the first frames)."""
+    key = np.prod(crlb, 1)
+    tie = np.random.default_rng(0).random(len(key))
+    return np.sort(np.lexsort((tie, key))[:n])
+
+
 class DME:
     """DME v2: drift estimation by entropy minimization with a learned temporal prior. Nothing to tune.
 
@@ -85,7 +94,7 @@ class DME:
         crlb = np.ascontiguousarray(crlb[:, :D])
         self.numframes = int(numframes if numframes is not None else framenum.max() + 1)
         if max_spots is not None and max_spots < len(positions):
-            best = np.sort(np.argsort(np.prod(crlb, 1))[:max_spots])
+            best = most_precise(crlb, max_spots)
             if self.verbose:
                 print(f"DME: using the {max_spots}/{len(positions)} localizations with the smallest CRLB")
             positions, framenum, crlb = positions[best], framenum[best], crlb[best]
@@ -211,7 +220,7 @@ def dme_estimate(positions, framenum, crlb, framesperbin=None, imgshape=None,
     dme_gpu.GPU_MEMORY_LIMIT_GB = float(gpuMemoryGB)
 
     if maxspots is not None and maxspots < len(positions):
-        best = np.sort(np.argsort(np.prod(crlb, 1))[:maxspots])
+        best = most_precise(crlb, maxspots)
         if verbose:
             print(f"dme_estimate: using the {maxspots}/{len(positions)} localizations with the smallest CRLB")
         positions, framenum, crlb = positions[best], framenum[best], crlb[best]
