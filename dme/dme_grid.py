@@ -25,7 +25,7 @@ import numpy as np
 import torch
 import torch.nn.functional as Fn
 
-from .dme_gpu import catmull_rom_basis, sync, cupy_available, gpu_budget, mem_scale
+from .dme_gpu import catmull_rom_basis, sync, cupy_available, gpu_budget, mem_scale, index_dtype, frame_curvature
 
 
 def _kernels(h, rk, dev):
@@ -63,8 +63,9 @@ class DMEGrid:
         self.dev = dev
         pos = torch.as_tensor(np.asarray(positions), dtype=torch.float32, device=dev)
         self.N, self.D = pos.shape
-        self.fr = torch.as_tensor(np.asarray(framenum), dtype=torch.long, device=dev)
-        self.F = int(numframes if numframes is not None else self.fr.max().item() + 1)
+        self.F = int(numframes if numframes is not None else np.max(framenum) + 1)
+        self.idt = index_dtype(max(self.N, self.F))           # int32 point / frame indices when they fit
+        self.fr = torch.as_tensor(np.asarray(framenum), device=dev).to(self.idt)
         crlb = np.asarray(crlb, np.float32)
         assert crlb.ndim == 1, "DMEGrid supports constant CRLB only (use DMECupy for per-spot CRLB)"
         self.scale = torch.as_tensor(crlb, device=dev)
@@ -75,6 +76,7 @@ class DMEGrid:
         self.halo = self.rk + 2
         sc = mem_scale(dev)                    # defaults are sized for 8 GB
         self.max_tile_cells, self.batch_cells = max(int(max_tile_cells * sc), 1 << 16), max(int(batch_cells * sc), 1 << 16)
+        self.point_chunk = None                # points per corner-index chunk on a single grid (None: from the budget)
         self._cornerset = torch.tensor(list(itertools.product([0, 1], repeat=self.D)), device=dev)
         self._tileoffs = torch.tensor(list(itertools.product([-1, 0, 1], repeat=self.D)), device=dev)
 
@@ -129,7 +131,7 @@ class DMEGrid:
         for d in range(1, D):
             mult.append(mult[-1] * int(dims[d - 1]))
         ncell = mult[-1] * int(dims[-1])
-        key = fr * ncell + (c * torch.tensor(mult, device=dev)).sum(1)
+        key = fr.long() * ncell + (c * torch.tensor(mult, device=dev)).sum(1)        # int64 (can exceed 2^31)
         skey, order = torch.sort(key)
         offs = [sum(o[d] * mult[d] for d in range(D)) for o in itertools.product([-1, 0, 1], repeat=D)]
         offs = [o for o in offs if o >= 0]
@@ -157,12 +159,12 @@ class DMEGrid:
                     ii, jj = order[ii], order[jj]
                     d = v[ii] - v[jj]
                     m = (d * d).sum(1) < R * R
-                    I.append(ii[m]); J.append(jj[m])
+                    I.append(ii[m].to(self.idt)); J.append(jj[m].to(self.idt))
                 s0 = s1
         if I:
             I, J = torch.cat(I), torch.cat(J)
         else:
-            I = J = torch.zeros(0, dtype=torch.long, device=dev)
+            I = J = torch.zeros(0, dtype=self.idt, device=dev)
         d = self.v[I] - self.v[J]
         self.sf_I, self.sf_J = I, J
         self.sf_K = torch.exp(-0.5 * (d * d).sum(1))
@@ -173,15 +175,20 @@ class DMEGrid:
         self.n_sf = len(I)
 
     # ------------------------------------------------------------------ grid evaluation
-    def _corners(self, p, slot, gcells, gmult):
-        """CIC corner flat indices [M, 2^D] and weights [M, 2^D] for local continuous coords p [M, D]."""
+    def _corners(self, p, slot, gcells, gmult, ncells=None):
+        """CIC corner flat indices [M, 2^D] and weights [M, 2^D] for local continuous coords p [M, D]. ncells: number
+        of cells of the grid; the indices are int32 when they fit (index_dtype), int64 otherwise or with a slot."""
+        dt = index_dtype(ncells) if (ncells is not None and slot is None) else torch.long
         b = torch.floor(p)
         f = p - b
-        b = b.long()
-        flat0 = (b * gmult).sum(1)
+        b = b.to(dt)
+        gm = gmult.to(dt)
+        flat0 = b[:, 0] * gm[0]                                      # explicit sum: .sum() would promote to int64
+        for d in range(1, self.D):
+            flat0 = flat0 + b[:, d] * gm[d]
         if slot is not None:
             flat0 = flat0 + slot * gcells
-        offs = (self._cornerset * gmult).sum(1)                      # [2^D], itertools order (last dim fastest)
+        offs = (self._cornerset * gmult).sum(1).to(dt)              # [2^D], itertools order (last dim fastest)
         w = torch.ones(len(p), 1, device=self.dev)
         for d in range(self.D):
             w = (w[:, :, None] * torch.stack([1 - f[:, d], f[:, d]], 1)[:, None, :]).reshape(len(p), -1)
@@ -203,6 +210,32 @@ class DMEGrid:
                 else:
                     outs[wi][o_pt, ki] = v
 
+    def _single_grid(self, c, gshape, weights_list, kinds_list, outs):
+        """_eval_grids on one grid. The corner indices and weights (2^D x 8 bytes per point) are computed once for
+        all points when they fit in a tenth of the memory budget, else per chunk of points (recomputed for the splat
+        and for each interpolated kind), so they do not scale the peak memory with N."""
+        D = self.D
+        gcells = math.prod(gshape)
+        gmult = torch.tensor([int(math.prod(gshape[d + 1:])) for d in range(D)], device=self.dev)
+        b = gpu_budget(self.dev)
+        ch = self.point_chunk or (self.N if b is None else max(int(0.1 * b / (2 ** D * 8)), 1 << 18))
+        if ch >= self.N:
+            idx, w = self._corners(c, None, 0, gmult, gcells)
+            self._splat_blur_interp(1, gshape, idx, w, None, idx, w, None, weights_list, kinds_list, outs)
+            return
+        chunks = [(s, min(s + ch, self.N)) for s in range(0, self.N, ch)]
+        for wi, (wt, kinds) in enumerate(zip(weights_list, kinds_list)):
+            g = torch.zeros(gcells, device=self.dev)
+            for s, e in chunks:
+                idx, w = self._corners(c[s:e], None, 0, gmult, gcells)
+                g.index_add_(0, idx.reshape(-1), (w * wt[s:e, None]).reshape(-1))
+            g = g.view(1, *gshape)
+            for ki, kd in enumerate(kinds):
+                bl = _blur(g, self.kern, kd).reshape(-1)
+                for s, e in chunks:
+                    idx, w = self._corners(c[s:e], None, 0, gmult, gcells)
+                    outs[wi][s:e, ki] = (bl[idx] * w).sum(1)
+
     def _eval_grids(self, u, weights_list, kinds_list, need_self=True):
         """
         For each (weights, kinds) evaluate interpolated blurred grids at all points.
@@ -215,15 +248,12 @@ class DMEGrid:
         extl = ext.tolist()
         if float(math.prod(extl)) <= self.max_tile_cells:
             # single grid, no tiling bookkeeping
-            gshape = extl
-            gmult = torch.tensor([int(math.prod(gshape[d + 1:])) for d in range(D)], device=self.dev)
-            idx, w = self._corners(c, None, 0, gmult)
-            self._splat_blur_interp(1, gshape, idx, w, None, idx, w, None, weights_list, kinds_list, outs)
+            self._single_grid(c, extl, weights_list, kinds_list, outs)
             return outs
         # banded along axis 0: sort by c0 once; each band's members (band + halo) and owners are contiguous slices
         other = int(math.prod(extl[1:]))
         T = max(self.max_tile_cells // other - 2 * H, 2 * H)
-        order = torch.argsort(c[:, 0])
+        order = torch.argsort(c[:, 0]).to(self.idt)
         cs = c[order]
         c0 = cs[:, 0].contiguous()
         nb = (extl[0] + T - 1) // T
@@ -243,8 +273,8 @@ class DMEGrid:
             shift[0] = bi * T - H
             mr = slice(m_lo[bi], m_hi[bi])
             orr = slice(o_lo[bi], o_hi[bi])
-            midx, mw = self._corners(cs[mr] - shift, None, 0, gmult)
-            oidx, ow = self._corners(cs[orr] - shift, None, 0, gmult)
+            midx, mw = self._corners(cs[mr] - shift, None, 0, gmult, math.prod(gshape))
+            oidx, ow = self._corners(cs[orr] - shift, None, 0, gmult, math.prod(gshape))
             bouts = [torch.empty(o_hi[bi] - o_lo[bi], len(k), device=self.dev) for k in kinds_list]
             self._splat_blur_interp(1, gshape, midx, mw, None, oidx, ow, None,
                                     [ws[mr] for ws in wsorted], kinds_list, bouts)
@@ -296,7 +326,9 @@ class DMEGrid:
         ones = torch.ones(self.N, device=self.dev)
         (G,) = self._eval_grids(u, [ones], [kinds])
         S = self._self_terms(u, kinds)
-        G = G - S
+        G -= S                                          # in place: one [N, kinds] array less at the peak
+        S1 = S[:, 1:1 + D].clone() if need_grad else None
+        del S
         Z = 1.0 + G[:, 0] - self.sf_sumK
         Z = Z.clamp(min=1.0)
         score = torch.log(Z.double()).mean().float()
@@ -308,7 +340,7 @@ class DMEGrid:
         # weighted density gradient (other end): grad Gw(u_k) = sum_j norm_j grad K(u_k - u_j)
         gkinds = kinds[1:1 + D]
         (Gw,) = self._eval_grids(u, [norm], [gkinds])
-        Gw = Gw - norm[:, None] * S[:, 1:1 + D]
+        Gw = Gw - norm[:, None] * S1
         sfw = torch.zeros(self.N, D, device=self.dev)
         sfw.index_add_(0, self.sf_I, self.sf_gK * norm[self.sf_J, None])
         sfw.index_add_(0, self.sf_J, -self.sf_gK * norm[self.sf_I, None])
@@ -319,14 +351,7 @@ class DMEGrid:
         hess = None
         if need_hess:
             # d^2 log Z_i / du_i^2 = hess G / Z - grad G grad G^T / Z^2 ; x2 for the other-end term (approximation)
-            Hg = torch.zeros(self.N, D, D, device=self.dev)
-            k = 1 + D
-            for d in range(D):
-                for e in range(d, D):
-                    Hg[:, d, e] = Hg[:, e, d] = G[:, k]
-                    k += 1
-            Hi = Hg * norm[:, None, None] - gG[:, :, None] * gG[:, None, :] * (norm ** 2)[:, None, None]
-            hf = torch.zeros(self.F, D, D, device=self.dev).index_add_(0, self.fr, 2 * Hi)
+            hf = frame_curvature(self.fr, self.F, [G[:, k] for k in range(1 + D, G.shape[1])], gG, norm)
             hess = self.frame_to_state_sq(hf) / self.N
         sync(self.dev)
         self.stats['t_eval'] += time.time() - t0

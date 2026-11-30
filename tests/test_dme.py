@@ -120,3 +120,31 @@ def test_gpu_memory_cap():
     with pytest.raises(torch.OutOfMemoryError, match='DME: '):
         dme_estimate(pos, fr, crlb, gpuMemoryGB=0.001, device='cuda', estimatePrecision=False)
     assert torch.cuda.get_per_process_memory_fraction(torch.cuda.current_device()) == 1.0
+
+
+def test_index_dtype():
+    from dme.dme_gpu import index_dtype
+    assert index_dtype(2 ** 31 - 1) == torch.int32 and index_dtype(2 ** 31) == torch.long
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA')
+def test_grid_chunked_corners():
+    """DMEGrid gives the same score / gradient / curvature with the corner indices of a single grid computed per
+    chunk of points as computed once for all points, and on the banded grid of a small memory budget."""
+    from dme import dme_gpu
+    from dme.dme_grid import DMEGrid
+    pos, fr, crlb, gt = simulate(2, n_frames=2000, n_sites=6000, fov=150)
+    old = dme_gpu.GPU_MEMORY_LIMIT_GB
+    try:
+        out = []
+        for gb, chunk in ((4.0, None), (4.0, 1 << 17), (0.001, None)):   # once / chunked / banded
+            dme_gpu.GPU_MEMORY_LIMIT_GB = gb
+            e = DMEGrid(pos, fr, crlb[0], 20, None, device='cuda')
+            e.point_chunk = chunk
+            assert e.fr.dtype == torch.int32
+            out.append(e.score_and_grad(e.state + 0.01, need_hess=True))
+    finally:
+        dme_gpu.GPU_MEMORY_LIMIT_GB = old
+    for other in out[1:]:
+        for a, b in zip(out[0], other):
+            torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-6)

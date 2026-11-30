@@ -19,7 +19,7 @@ import numpy as np
 import torch
 import cupy as cp
 
-from .dme_gpu import DMEGPU, sync
+from .dme_gpu import DMEGPU, sync, frame_curvature
 
 _SRC = r'''
 template<int D, bool PERSPOT, bool GRAD>
@@ -249,13 +249,6 @@ class DMECupy(DMEGPU):
         fsorted = self.fr[order]
         grad = torch.zeros(self.F, D, device=self.dev).index_add_(0, fsorted, gs) / self.N
         gG = own[:, 1:1 + D]
-        Hg = torch.empty(len(us), D, D, device=self.dev)
-        k = 1 + D
-        for a in range(D):
-            for c in range(a, D):
-                Hg[:, a, c] = Hg[:, c, a] = own[:, k]
-                k += 1
-        Hi = Hg * norm[:, None, None] - gG[:, :, None] * gG[:, None, :] * (norm ** 2)[:, None, None]
-        hess = torch.zeros(self.F, D, D, device=self.dev).index_add_(0, fsorted, 2 * Hi) / self.N
+        hess = frame_curvature(fsorted, self.F, [own[:, k] for k in range(1 + D, NO)], gG, norm) / self.N
         sync(self.dev)
         return score, grad, hess

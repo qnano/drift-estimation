@@ -97,6 +97,29 @@ def out_of_memory(ex, n):
         f"PyTorch: {ex}")
 
 
+def index_dtype(n):
+    """Integer dtype for indices up to n (exclusive): int32 when they fit (half the memory of int64 for the
+    per-localization and per-grid-cell index arrays), else int64."""
+    return torch.int32 if n <= 2 ** 31 - 1 else torch.long
+
+
+def frame_curvature(fr, F, comps, gG, norm):
+    """Per-frame sum [F, D, D] of the own-end curvature of log Z_i, x2 for the other end:
+    2 (H_i / Z_i - g_i g_i^T / Z_i^2), with norm = 1 / Z [N], g = gG [N, D] and the upper-triangle components of H_i
+    in comps (list of [N], order (0,0), (0,1), ..., (1,1), ...). One component at a time: no [N, D, D] arrays."""
+    D = gG.shape[1]
+    hf = torch.zeros(F, D, D, device=gG.device)
+    norm2 = norm ** 2
+    k = 0
+    for d in range(D):
+        for e in range(d, D):
+            h = torch.zeros(F, device=gG.device).index_add_(0, fr, 2 * (comps[k] * norm - gG[:, d] * gG[:, e] * norm2))
+            hf[:, d, e] = h
+            hf[:, e, d] = h
+            k += 1
+    return hf
+
+
 def mem_scale(device):
     """Factor (<= 1) for the default chunk sizes, which are tuned for 8 GB: smaller when less memory is allowed/free."""
     b = gpu_budget(device)
@@ -141,8 +164,8 @@ class DMEGPU:
         self.dev = dev
         pos = torch.as_tensor(np.asarray(positions), dtype=torch.float32, device=dev)
         self.N, self.D = pos.shape
-        self.fr = torch.as_tensor(np.asarray(framenum), dtype=torch.long, device=dev)
-        self.F = int(numframes if numframes is not None else self.fr.max().item() + 1)
+        self.F = int(numframes if numframes is not None else np.max(framenum) + 1)
+        self.fr = torch.as_tensor(np.asarray(framenum), device=dev).to(index_dtype(max(self.N, self.F)))
 
         crlb = np.asarray(crlb, dtype=np.float32)
         self.const_crlb = crlb.ndim == 1

@@ -29,7 +29,7 @@ import torch.nn as nn
 import torch.nn.functional as Fn
 
 from .dme_grid import DMEGrid, dme_grid_estimate, choose_backend
-from .dme_gpu import cupy_available, mem_scale
+from .dme_gpu import cupy_available, mem_scale, index_dtype, frame_curvature
 
 WEIGHTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'weights', 'temporal_prior.pt')
 WEIGHTS_SMALL = os.path.join(os.path.dirname(WEIGHTS), 'temporal_prior_small.pt')
@@ -202,7 +202,7 @@ class DMEPairs:
         dev = torch.device(device)
         self.scale = torch.as_tensor(np.asarray(crlb, np.float32), device=dev)
         self.v = torch.as_tensor(np.asarray(positions, np.float32), device=dev) / self.scale
-        self.fr = torch.as_tensor(np.asarray(framenum), dtype=torch.long, device=dev)
+        self.fr = torch.as_tensor(np.asarray(framenum), device=dev).to(index_dtype(max(len(framenum), int(numframes))))
         self.N, self.D = self.v.shape
         self.F = int(numframes)
         self.state = torch.as_tensor(np.asarray(initial_drift, np.float32)[:self.F], device=dev) / self.scale
@@ -222,8 +222,8 @@ class DMEPairs:
         grad = torch.zeros(self.F, self.D, device=u.device).index_add_(0, self.fr, -dSdu) / self.N
         hess = None
         if need_hess:     # as DMEGrid: own-end curvature of log Z_i, x2 for the other end
-            Hi = Hg * norm[:, None, None] - gG[:, :, None] * gG[:, None, :] * (norm ** 2)[:, None, None]
-            hess = torch.zeros(self.F, self.D, self.D, device=u.device).index_add_(0, self.fr, 2 * Hi) / self.N
+            comps = [Hg[:, d, e] for d in range(self.D) for e in range(d, self.D)]
+            hess = frame_curvature(self.fr, self.F, comps, gG, norm) / self.N
         return score, grad, hess
 
 
